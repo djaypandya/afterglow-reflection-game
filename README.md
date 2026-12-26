@@ -4,7 +4,7 @@ A 2026 reflection game for friends sitting together. Play on separate phones or 
 
 ## Hosting
 
-Upload **only `index.html`** to a static HTTPS host and open its URL. There is no build step, account, API key or database to set up. The HTML includes the game, questions, two illustrations, fonts and MQTT.js 5.10.4. Bundling the client avoids a third-party script request from an in-app browser.
+Upload **only `index.html`** to GitHub Pages or another static HTTPS host and open its URL. There is no build step, account, API key or database to set up. The HTML includes the game, questions, two illustrations, fonts and MQTT.js 5.10.4. Bundling the client avoids a third-party script request from an in-app browser.
 
 The host must serve the file as HTML and allow its inline scripts, styles, embedded images and fonts. Multiplayer needs internet access and outbound secure WebSocket connections to at least one broker that everyone can reach. A local file URL won't give friends a usable link.
 
@@ -30,9 +30,12 @@ In both modes the 60 original questions are shuffled as a bag. Every slip comes 
 ## Sync and recovery
 
 - A random six-digit code goes in the URL fragment. Player IDs remain 16 characters long. Each room uses the MQTT topic prefix `afterglow/2026/v1/<code>/`.
-- Before sharing a new code, the host checks local saves, listens for retained state and host pulses on the selected broker for just over five seconds, and sends a probe. Even an old retained snapshot counts as occupied. After five occupied candidates, leave and create again. A returning host keeps its code and tries the other broker if it sees another host. Brokers cannot reserve a code atomically or guarantee uniqueness across brokers.
-- The preferred broker is `wss://broker.emqx.io:8084/mqtt`. The fallback is `wss://broker.hivemq.com:8884/mqtt`. Clients automatically try the other broker after a connection failure or missing host heartbeat. The two brokers are independent. Guests look for a live host, and the host republishes its latest snapshot on reconnect.
-- The host processes requests in order. It publishes a versioned, retained snapshot on `state` at QoS 1. Guests validate incoming state and ignore old versions. Requests on `request` carry the player ID and, for turn actions, the round and index. A pending action is retried until the turn changes. A replay can't advance a later question.
+- Focusing or typing in the multiplayer name or code field opens clean MQTT connections to `wss://broker.emqx.io:8084/mqtt` and `wss://broker.hivemq.com:8884/mqtt`. Each gets a random connection ID. Before submission there is no room subscription, player identity or publication. Unused connections close after a minute or when entering Car mode.
+- A new host uses the first ready broker and closes the other connection. It checks local saves, subscribes and sends a probe. Retained state, even from an old game, or a live host pulse means the code is taken. Allowing one full five-second heartbeat plus 250 ms protects against missing retained state or a lost probe. After five occupied codes, leave and create again. A returning host checks its saved broker for conflicts for 500 ms after subscribing. It keeps its code and tries the other broker on conflict or connection failure. Codes cannot be reserved atomically or guaranteed unique across independent brokers.
+- Guests see their own name and **Joining** immediately. They send a join request as soon as the first subscription succeeds, preferring a saved broker on return. A probe without a name checks the other broker in parallel. A live host pulse selects the connection and closes the other one. A guest follows the host to that broker if needed. Previously confirmed guests also check the saved host ID.
+- The host adds a new player immediately, saves the change and sends a retained snapshot on `state` and a presence message on `pulse`. **Live** requires a matching snapshot and live pulse with the same host, version and player membership. A retained snapshot alone cannot confirm a join. **Retrying** appears after 900 ms if confirmation is still missing. A connection timeout or lost heartbeat triggers a fresh search.
+- Subscriptions and publications use QoS 0. Brokers can drop messages or discard retained snapshots. Unconfirmed guests ask for a fresh snapshot and pulse at 400 ms and 900 ms, then on the five-second heartbeat. The host handles duplicate joins by ID. A newer pulse also lets a guest detect a missed state change and request it again.
+- **Done** shows a tick immediately and **New round** shows that the round is starting. The button stays disabled while waiting. Guests resend the same `request` on the fast retry schedule until the host changes the turn or round. Only the host advances play and draws questions. Each action includes the player ID, round and turn index, so a replay cannot advance a later question.
 - Five-second check-ins and host messages on `pulse` track presence. After about 22 seconds without a check-in, a player is marked away and left out of future draws until they return. Current assignments stay fixed.
 - Each browser saves its room identity in local storage. The host also saves the latest snapshot. History state provides a fallback for a same-tab refresh when storage is blocked. Open the same link in the same browser to resume. Keep one tab per player. A different browser or cleared storage can create a new identity.
 - If the host sleeps or closes the page, bring the original tab back or reopen the link in that browser. If the question owner loses connection, wait for them to reconnect. Losing the host's saved state or an assigned owner's identity can require creating a fresh game.
@@ -44,11 +47,30 @@ Six digits are easier to guess. Play multiplayer only with trusted friends, use 
 
 ## Verification
 
-Run `node test.mjs` with Node.js 20 or newer. No package installation is needed. Tests extract the rules directly from the HTML.
+Run `node test.mjs` with Node.js 20 or newer. No package installation is needed. The tests extract the game rules and sync code directly from the HTML. **22 passed, 0 failed** on Node.js 24.22.1. Coverage includes connection warm-up and cleanup, collisions, retries, fallback, stale messages, action replays, six-digit and legacy invites, autofill attributes, Car mode, permissions and question refills.
 
-- **15 passed, 0 failed** on Node.js 24.22.1. Tests cover code generation, invite parsing, autofill attributes, legacy codes, simulated broker collisions and fallback, Car mode, roster edits, question refills, multiplayer permissions, replays and snapshot validation.
-- Chromium checks covered one-phone play at 360 × 640, refresh, roster changes and invite paste. Two separate browser sessions at 320 × 568 used the embedded MQTT client with a local Aedes broker to check copied code and message, link join, host refresh, turn completion and a guest starting a new round.
-- Public brokers, native iOS autofill and messaging app webviews remain unverified.
+### Local join latency
+
+The optional `test-browser.mjs` starts two independent Aedes brokers on loopback and serves a copy of the HTML with just the broker URLs replaced. It uses the embedded MQTT client in three isolated Chromium sessions at 360 × 640. Both connections are warm before submission. The second guest reaches the other broker first and joins mid-round with a duplicate name.
+
+One local run measured these times from the form submit event. The host time ends when the player appears in the host's state and rendered roster. The guest time ends when the confirmed state and roster include that player's ID and name. Timing uses `performance.timeOrigin + performance.now()` in each session. The immediate joining screen does not count as confirmation.
+
+| Join scenario | Host sees player | Guest sees player | Guest shows Live |
+| --- | ---: | ---: | ---: |
+| Same broker first | 26.4 ms | 33.1 ms | 33.1 ms |
+| Other broker first, mid-round | 35.5 ms | 42.6 ms | 42.6 ms |
+
+The test requires all three timings to be under 1,000 ms for each join. It also drops the first Done and New round requests, refreshes a guest and the host, and disconnects all three clients to check they recover the same game on the other broker.
+
+To reproduce with a local Chromium executable, install the test-only dependencies in a temporary directory and set `CHROME_PATH` to your browser.
+
+```sh
+deps=$(mktemp -d)
+npm install --prefix "$deps" aedes@0.51.3 ws@8.23.4 playwright-core@1.66.1
+NODE_PATH="$deps/node_modules" CHROME_PATH=/path/to/chromium node test-browser.mjs
+```
+
+The local measurements exclude typing, connection warm-up and the host's code check. Public broker load, network round trips, blocked WebSockets and background tab throttling can all increase the time to join. Public brokers, native iOS autofill and messaging app webviews remain unverified.
 
 ## Assets
 

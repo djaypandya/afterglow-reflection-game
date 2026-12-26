@@ -714,8 +714,56 @@ function remember(identity) {
   catch { if (location.hash!=='#'+identity.code) location.hash=identity.code }
 }
 
-// A room has one writer. Guests send intents, so simultaneous taps and joins
-// are serialised even if a QoS 1 message arrives more than once.
+// Warming opens clean, anonymous transports only. A Room takes ownership on submit.
+class Connections {
+  constructor(indices) {
+    this.links=new Set();
+    this.ready=[];
+    for (const index of indices) {
+      const client=mqtt.connect(brokers[index],{
+        clientId:'ag'+randomId(),clean:true,reconnectPeriod:0,
+        connectTimeout:6500,keepalive:15,queueQoSZero:false
+      });
+      const link={client,index};
+      this.links.add(link);
+      client.on('connect',()=>{
+        if (!this.links.has(link)) return;
+        this.ready.push(link);
+        this.onReady?.(link);
+      });
+      const fail=()=>{
+        if (!this.links.has(link)) return;
+        this.close(link);
+        this.onFailure?.(link);
+      };
+      client.on('error',fail);
+      client.on('close',fail);
+    }
+  }
+  close(link) {
+    this.links.delete(link);
+    this.ready=this.ready.filter(item=>item!==link);
+    link.client.end(true);
+  }
+  keep(only) {
+    for (const link of this.links) if (link!==only) this.close(link);
+  }
+}
+let warm,expiry;
+function coolDown() {
+  clearTimeout(expiry);
+  warm?.keep();
+  warm=null;
+}
+function preconnect() {
+  if (session || car || warm?.links.size) return;
+  coolDown();
+  warm=new Connections([0,1]);
+  expiry=setTimeout(coolDown,60000);
+}
+
+// One host serialises requests. A guest trusts a snapshot only after a live
+// pulse from that broker confirms both the host and the guest's membership.
 class Room {
   constructor(identity,creating=false) {
     this.creating=creating;
@@ -725,8 +773,8 @@ class Room {
     this.state=identity.snapshot || null;
     this.seen=new Map([[identity.id,Date.now()]]);
     this.present=[];
-    this.broker=identity.broker===1?1:0;
-    this.status=creating?'Checking code':'Connecting';
+    this.broker=identity.broker;
+    this.status=creating?'Checking code':this.host?'Connecting':'Joining';
     this.pending=null;
     this.live=false;
     this.stopped=false;
@@ -736,94 +784,181 @@ class Room {
   connect() {
     if (this.stopped) return;
     if (this.creating && restore(this.me.code)) return this.collision();
-    const {id}=this.me;
-    const client=mqtt.connect(brokers[this.broker],{
-      clientId:'ag'+randomId(), clean:true, reconnectPeriod:0,
-      connectTimeout:6500,keepalive:15,queueQoSZero:false
-    });
-    this.client=client;
-    const current=()=>this.client===client && !this.stopped;
+    // A returning host must try its saved broker before moving the room.
+    const fixed=this.host && (this.broker===0 || this.broker===1);
+    if (fixed && warm) warm.keep([...warm.links].find(link=>link.index===this.broker));
+    const pool=this.pool=warm?.links.size ? warm : new Connections(fixed?[this.broker]:[0,1]);
+    warm=null;
+    clearTimeout(expiry);
     this.timeout=setTimeout(()=>this.retry(),7500);
-    client.on('error',()=>{ if(current()) this.retry() });
-    client.on('close',()=>{ if(current()) this.retry() });
-    client.on('connect',()=>{
-      if (!current()) return;
-      const suffixes=this.host ? ['request','state','pulse'] : ['state','pulse'];
-      client.subscribe(suffixes.map(x=>this.prefix+x),{qos:1},(err,grants)=>{
-        if(!current()) return;
-        if(err || !grants || grants.some(g=>g.qos>2)) return this.retry();
-        if (!this.host) {
-          this.connected=true;
-          this.lastPulse=Date.now();
-          this.hello();
-          return;
-        }
-        // Listen through a heartbeat before claiming a fresh code, even on
-        // brokers that discard retained messages. Existing hosts answer probes.
-        clearTimeout(this.timeout);
-        this.timeout=setTimeout(()=>this.retry(),12000);
-        client.publish(this.prefix+'request',JSON.stringify({type:'probe',id}));
-        this.check=setTimeout(()=>{
-          if (!current() || !client.connected) return;
-          this.creating=false;
-          this.connected=true;
-          this.lastPulse=Date.now();
-          this.me.broker=this.broker;
-          remember(this.me);
-          this.publishState();
-          this.pulse();
-          draw();
-        },this.creating ? heartbeat+500 : 1000);
-      });
-    });
-    client.on('message',(topic,bytes)=>{
-      if (!current() || bytes.length>24000) return;
+    if (!this.host) this.slow=setTimeout(()=>{
+      if (!this.live && this.status==='Joining') { this.status='Retrying'; draw() }
+    },900);
+    pool.onFailure=link=>{
+      if (!pool.links.size) return this.retry();
+      if (this.host || (this.link && this.link!==link)) return;
+      // During discovery the other subscription may already be usable.
+      this.cancelRetries();
+      this.connected=false;
+      this.link=null;
+      const remaining=pool.ready.find(item=>item.subscribed);
+      if (remaining) this.join(remaining);
+    };
+    pool.onReady=link=>this.subscribe(link);
+    for (const link of pool.ready) if (pool.links.has(link)) this.subscribe(link);
+  }
+  subscribe(link) {
+    const {client}=link, pool=this.pool;
+    const current=()=>pool.links.has(link);
+    if (this.host) {
+      pool.keep(link);
+      this.select(link);
+    }
+    client.on('message',(topic,bytes,packet)=>{
+      if (!current() || bytes.length>24000 || !topic.startsWith(this.prefix)) return;
       let data;
       try { data=JSON.parse(bytes.toString()) } catch { return }
       if (!data || typeof data!=='object') return;
-      if (this.host && !this.connected) {
-        const occupied=(topic===this.prefix+'state' && validState(data)) ||
-          (topic===this.prefix+'pulse' && validId(data.host));
-        if (occupied && data.host!==id) return this.collision();
-        // Simultaneous creators yield to the lower ID.
-        if (topic===this.prefix+'request' && data.type==='probe' && validId(data.id) &&
-            this.creating && data.id<id) return this.collision();
-        return;
+      const suffix=topic.slice(this.prefix.length);
+      if (packet?.retain && (suffix!=='state' || this.live)) return;
+      if (this.host) this.hostMessage(suffix,data);
+      else this.guestMessage(link,suffix,data);
+    });
+    const suffixes=this.host ? ['request','state','pulse'] : ['state','pulse'];
+    client.subscribe(suffixes.map(x=>this.prefix+x),{qos:0},(err,grants)=>{
+      if (!current()) return;
+      if (err || !grants?.length || grants.some(g=>g.qos>2)) {
+        pool.close(link);
+        return pool.onFailure(link);
       }
-      if (topic===this.prefix+'request' && this.host && data.id!==id) {
-        if (data.type==='probe') this.pulse();
-        else this.receive(data);
-      }
-      if (topic===this.prefix+'state' && !this.host &&
-          (!this.me.hostId || this.me.hostId===data.host) && newer(this.state,data)) {
-        this.state=data;
-        if (this.pending && (this.pending.round!==data.round || this.pending.index!==data.index)) this.pending=null;
-        draw();
-      }
-      if (topic===this.prefix+'pulse' && Array.isArray(data.online) && data.online.length<=QUESTIONS.length &&
-          data.online.every(validId) && this.state?.host===data.host && data.version>=this.state.version) {
-        const changed=this.present.join()!==data.online.join();
-        this.present=data.online;
-        if (!data.online.includes(id)) {
-          if (!player(this.state,id) && this.state.players.length===QUESTIONS.length) {
-            this.status='Game full';
-            draw();
-          } else if (!this.host) this.hello();
-          return;
-        }
-        this.lastPulse=Date.now();
-        clearTimeout(this.timeout);
-        if (!this.live) {
-          this.live=true;
-          this.status='Live';
-          if (!this.host) this.me.hostId=data.host;
-          this.me.broker=this.broker;
-          remember(this.me);
-          draw();
-        } else if (changed) draw();
-        if (data.version>this.state.version && !this.host) this.hello();
+      link.subscribed=true;
+      if (this.host) return this.checkCode();
+      const saved=this.me.broker;
+      if (!this.link && (saved===undefined || saved===link.index || pool.links.size===1)) {
+        this.join(link);
+      } else {
+        // The fastest transport may lead to an empty room. Probe the other
+        // broker without registering a second player or sending a name.
+        this.probe(link);
+        if (!this.link) this.fastRetries();
       }
     });
+  }
+  select(link) {
+    this.link=link;
+    this.broker=link.index;
+    this.lastPulse=Date.now();
+  }
+  join(link) {
+    this.select(link);
+    this.connected=true;
+    this.hello();
+    this.fastRetries();
+  }
+  probe(link) {
+    link.client.publish(this.prefix+'request',JSON.stringify({type:'probe',id:this.me.id}),{qos:0});
+  }
+  checkCode() {
+    clearTimeout(this.timeout);
+    this.timeout=setTimeout(()=>this.retry(),12000);
+    this.probe(this.link);
+    // Allow a full presence cycle for a fresh code if retention or a probe
+    // fails. Returning hosts only need a short window for conflicting state.
+    this.check=setTimeout(()=>{
+      this.creating=false;
+      this.connected=true;
+      this.me.broker=this.broker;
+      remember(this.me);
+      this.publishState();
+      this.pulse();
+      draw();
+    },this.creating ? heartbeat+250 : 500);
+  }
+  hostMessage(topic,data) {
+    const {id}=this.me;
+    if (!this.connected) {
+      const occupied=(topic==='state' && validState(data)) || (topic==='pulse' && validId(data.host));
+      if (occupied && data.host!==id) return this.collision();
+      if (topic==='request' && data.type==='probe' && validId(data.id) &&
+          this.creating && data.id<id) return this.collision();
+      return;
+    }
+    if (topic==='request' && data.id!==id) {
+      if (data.type==='probe') this.pulse();
+      else this.receive(data);
+    }
+    if (topic==='pulse' && data.host===id && data.version===this.state.version &&
+        Array.isArray(data.online) && data.online.includes(id)) this.confirm(this.online());
+  }
+  guestMessage(link,topic,data) {
+    const {id,hostId}=this.me;
+    if (hostId && data.host!==hostId) return;
+    if (topic==='state') {
+      if (this.live) {
+        if (newer(this.state,data) && player(data,id)) {
+          this.applyState(data);
+          draw();
+        }
+        return;
+      }
+      if (!validState(data) || (this.state && data.version<this.state.version)) return;
+      link.snapshot=data;
+    } else if (topic==='pulse' && link.subscribed && validId(data.host) &&
+        Number.isSafeInteger(data.version) && data.version>0 &&
+        Array.isArray(data.online) && data.online.length<=QUESTIONS.length && data.online.every(validId)) {
+      if (this.state && data.version<this.state.version) return;
+      if (this.live) {
+        if (data.version>this.state.version || !data.online.includes(id)) this.hello();
+        else this.confirm(data.online);
+        return;
+      }
+      this.pool.keep(link);
+      link.pulse=data;
+      if (this.link!==link) this.join(link);
+    } else return;
+    const {snapshot,pulse}=link;
+    if (!snapshot || !pulse || snapshot.host!==pulse.host || snapshot.version!==pulse.version) return;
+    if (!player(snapshot,id)) {
+      if (snapshot.players.length===QUESTIONS.length) {
+        this.stop();
+        this.status='Game full';
+        draw();
+      }
+      return;
+    }
+    if (!pulse.online.includes(id)) return;
+    this.applyState(snapshot);
+    link.snapshot=link.pulse=null;
+    this.me.hostId=snapshot.host;
+    this.confirm(pulse.online);
+  }
+  applyState(state) {
+    this.state=state;
+    if (this.pending && (this.pending.round!==state.round || this.pending.index!==state.index)) {
+      this.pending=null;
+      this.cancelRetries();
+    }
+  }
+  confirm(online) {
+    const changed=this.present.join()!==online.join();
+    this.present=online;
+    this.lastPulse=Date.now();
+    if (this.live) {
+      if (changed) draw();
+      return;
+    }
+    clearTimeout(this.timeout);
+    clearTimeout(this.slow);
+    this.cancelRetries();
+    this.live=true;
+    this.status='Live';
+    this.me.broker=this.broker;
+    remember(this.me);
+    if (this.pending) {
+      this.publish('request',this.pending);
+      this.fastRetries();
+    }
+    draw();
   }
   collision() {
     // A saved game must keep its link. Try its other broker without overwriting anyone.
@@ -841,13 +976,27 @@ class Room {
     draw();
   }
   publish(topic,data,retained=false) {
-    if (!this.connected || !this.client?.connected) return;
+    if (!this.connected || !this.link?.client.connected) return;
     if (topic==='request' && this.me.hostId) data={...data,hostId:this.me.hostId};
-    this.client.publish(this.prefix+topic,JSON.stringify(data),{retain:retained,qos:retained?1:0});
+    this.link.client.publish(this.prefix+topic,JSON.stringify(data),{retain:retained,qos:0});
   }
   publishState() { this.publish('state',this.state,true) }
   hello() {
-    this.publish('request',{type:'join',id:this.me.id,name:this.me.name,version:this.state?.version||0});
+    // Version zero asks for a fresh snapshot AND pulse even on a duplicate join.
+    this.publish('request',{type:'join',id:this.me.id,name:this.me.name,version:this.live?this.state.version:0});
+  }
+  cancelRetries() {
+    for (const timer of this.retries || []) clearTimeout(timer);
+    this.retries=[];
+  }
+  fastRetries() {
+    this.cancelRetries();
+    this.retries=[400,900].map(delay=>setTimeout(()=>{
+      if (!this.live) {
+        this.hello();
+        for (const link of this.pool.links) if (link!==this.link && link.subscribed) this.probe(link);
+      } else if (this.pending) this.publish('request',this.pending);
+    },delay));
   }
   online() {
     return this.state.players.filter(p=>p.id===this.me.id ||
@@ -877,10 +1026,15 @@ class Room {
         draw();
       } else if (!player(this.state,data.id)) {
         this.seen.delete(data.id);
-        this.pulse();
+        if (this.state.players.length===QUESTIONS.length) {
+          this.publishState();
+          this.pulse();
+        }
       } else if (data.version!==this.state.version || !previous || Date.now()-previous>=grace) {
+        this.present=this.online();
         this.publishState();
         this.pulse();
+        draw();
       }
     }
   }
@@ -892,6 +1046,7 @@ class Room {
     else {
       this.pending=request;
       this.publish('request',request);
+      this.fastRetries();
       draw();
     }
   }
@@ -901,8 +1056,8 @@ class Room {
     if (this.host) this.pulse();
     else {
       this.hello();
-      if (this.pending) {
-        if (this.pending.type==='new' && this.present.length<2) { this.pending=null; draw() }
+      if (this.live && this.pending) {
+        if (this.pending.type==='new' && this.present.length<2) { this.pending=null; this.cancelRetries(); draw() }
         else this.publish('request',this.pending);
       }
     }
@@ -910,24 +1065,23 @@ class Room {
   disconnect() {
     clearTimeout(this.check);
     clearTimeout(this.timeout);
-    const client=this.client;
-    this.client=null;
+    clearTimeout(this.slow);
+    this.cancelRetries();
+    this.pool?.keep();
+    this.link=null;
     this.connected=false;
     this.live=false;
-    if (client) client.end(true);
   }
   retry() {
     this.disconnect();
     if(this.stopped) return;
-    // A retained snapshot alone cannot identify a live host across brokers.
-    if (!this.host && !this.me.hostId) this.state=null;
     this.status='Reconnecting';
-    this.broker=(this.broker+1)%brokers.length;
+    if (this.host && this.broker!==undefined) this.broker=(this.broker+1)%brokers.length;
     draw();
-    this.timeout=setTimeout(()=>this.connect(),1400);
+    this.timeout=setTimeout(()=>this.connect(),400);
   }
   stop() {
-    if(!this.host) this.publish('request',{type:'leave',id:this.me.id});
+    if(!this.host && this.live) this.publish('request',{type:'leave',id:this.me.id});
     this.stopped=true;
     clearInterval(this.timer);
     this.disconnect();
@@ -935,7 +1089,12 @@ class Room {
 }
 
 let session=null, joining=false, toastTimer, car=null;
+for (const field of [$('name'),$('room')]) {
+  field.addEventListener('focus',preconnect);
+  field.addEventListener('input',preconnect);
+}
 function showCar() {
+  coolDown();
   try { history.replaceState({car},'',location.pathname+location.search) } catch {}
   document.querySelector('main').classList.add('play','car');
   $('home').hidden=true;
@@ -1036,7 +1195,7 @@ function draw() {
   $('connection').textContent=status;
   document.querySelector('.dot').classList.toggle('live',live);
   $('invite').hidden=!isLobby;
-  $('circle').hidden=!mine;
+  $('circle').hidden=!mine && (host || status==='Game full');
   $('share').hidden=!!car || !mine || isLobby;
   $('progress').hidden=!playing;
   $('counter').textContent=playing ? 'Round '+s.round+' · '+(s.index+1)+' of '+s.turns.length : '';
@@ -1046,8 +1205,11 @@ function draw() {
     html='<h2>'+(status==='Codes busy'?'Try again':'Finding a free code…')+'</h2>';
     message=status==='Codes busy'?'Leave and create a game to try again.':'Checking for another host before sharing your code.';
   } else if (!mine) {
-    html='<h2>Finding your game…</h2>';
-    message='Looking for the host. Keep this page open.';
+    html='<h2>'+(status==='Game full'?'Game full':'Joining '+formatted(me.code)+'…')+'</h2>';
+    $('count').textContent='Joining';
+    $('next').textContent='';
+    setContent($('players'),'<li><span>'+escapeText(me.name)+' (you)</span></li>');
+    message=status==='Retrying'?'Still looking for the host. Retrying now.':'Looking for the host. Keep this page open.';
   } else if (isLobby) {
     html='<h2>Gather your friends</h2><p class="small" style="margin-top:12px">Share the link or game code</p>'+
       '<button id="code" class="'+(validId(me.code)?'':'short')+'" aria-label="Copy game code '+formatted(me.code)+'">'+formatted(me.code)+icon('copy')+'</button>';
@@ -1079,8 +1241,8 @@ function draw() {
     $('next').textContent=next;
     const list=s.players.map(p=>{
       const i=s.turns.findIndex(t=>t.id===p.id);
-      const done=i>=0 && i<s.index;
-      const current=playing && i===s.index;
+      const done=i>=0 && (i<s.index || (i===s.index && pending?.type==='done'));
+      const current=playing && !done && i===s.index;
       const queued=playing && i<0;
       const away=live && !present.includes(p.id);
       const name=p.name+(p.id===me.id?' (you)':'');
@@ -1090,6 +1252,7 @@ function draw() {
     });
     setContent($('players'),list.join(''));
   }
+  if (pending) message='Waiting for the host to confirm.';
   if (!live && status==='Reconnecting') message=host ?
     'Trying another connection. Check your internet and keep this page open.' :
     'Looking for the host again. Check the code and ask them to keep the game open.';
@@ -1097,7 +1260,7 @@ function draw() {
   $('message').textContent=message;
   $('action').hidden=!button;
   $('action').disabled=!enabled;
-  $('action').textContent=pending?'Updating…':button;
+  $('action').textContent=pending ? (pending.type==='done'?'Finishing…':'Starting round…') : button;
   $('action').onclick=()=>{
     if (!car) return session.act(type);
     car.state=carAction(s,type);
