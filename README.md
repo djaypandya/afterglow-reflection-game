@@ -1,26 +1,36 @@
 # Afterglow
 
-A 2026 reflection game for friends sitting together. Everyone sees the same question on their phone. All answers stay in the room.
+A 2026 reflection game for friends sitting together. Play on separate phones or share one phone in Car mode. All answers stay in the room.
 
 ## Hosting
 
 Upload **only `index.html`** to a static HTTPS host and open its URL. There is no build step, account, API key or database to set up. The HTML includes the game, questions, two illustrations, fonts and MQTT.js 5.10.4. Bundling the client avoids a third-party script request from an in-app browser.
 
-The host must serve the file as HTML and allow its inline scripts, styles, embedded images and fonts. Live play needs internet access and outbound secure WebSocket connections to at least one broker that everyone can reach. A local file URL won't give friends a usable link.
+The host must serve the file as HTML and allow its inline scripts, styles, embedded images and fonts. Multiplayer needs internet access and outbound secure WebSocket connections to at least one broker that everyone can reach. A local file URL won't give friends a usable link.
 
-## Playing
+## Playing on one phone
+
+1. Tap **Car mode, one phone**. A passenger runs the phone. The driver leaves it alone.
+2. Enter each first name and tap **Add**. Matching names get numbers. Tap **Remove** to correct a mistake. With 2 to 60 players, tap **Start round**.
+3. Read out the name and question. Everyone answers aloud or passes. Tap **Done** once the group has finished. A tick marks each completed question.
+4. Tap **New round** to keep the group or **Edit players** to change it before starting again. Both keep the remaining questions in the bag. **Exit car mode** clears the local game.
+
+Car mode needs no code or network connection once the page has loaded. Names, progress and the remaining questions stay in the current tab’s history state. A same-tab refresh can resume if the browser preserves that state and can reload the page. Offline reloading is not guaranteed.
+
+## Playing on separate phones
 
 1. Enter your first name, tap **Create game** and keep that tab open. Wait for **Live**.
-2. Tap **Copy invite link** and send the link to your group. You can also tap the code to copy it. Friends can open the link or use **Join** with the code or link. If the browser blocks copying, select and copy the text shown.
+2. Tap **Copy invite message**. The first line reads `Afterglow code: 482913` with your six digits, followed by the join link on its own line. Tap the code itself to copy just the digits. Opening the link fills in the code. Friends can also choose **Join** and type all six digits, including any leading zeros, or paste the message, code or link. The input requests one-time-code autofill where supported. Older 16-character codes still work by paste or link. If the browser blocks copying, select and copy the text shown.
 3. Check the player list before tapping **Start round**. At least two players must be connected. Matching names get numbers in join order.
 4. Each connected player draws a different question. The owner reads theirs aloud. Go round the circle so everyone can answer or say “pass”. Only the owner can tap **Done** once everyone has had a turn. A tick marks each finished question.
 5. Someone joining mid-round can answer aloud straight away. They'll draw their first question next round. After the last question, anyone can tap **New round**.
 
-The 60 original questions are shuffled as a bag. Every slip comes out once before the bag is refilled. If it runs out partway through a round, slips already drawn in that round stay in the new bag for later.
+In both modes the 60 original questions are shuffled as a bag. Every slip comes out once before the bag is refilled. If it runs out partway through a round, slips already drawn in that round stay in the new bag for later.
 
 ## Sync and recovery
 
-- A random 16-character code (80 random bits) goes in the URL fragment. Each room uses the MQTT topic prefix `afterglow/2026/v1/<code>/`.
+- A random six-digit code goes in the URL fragment. Player IDs remain 16 characters long. Each room uses the MQTT topic prefix `afterglow/2026/v1/<code>/`.
+- Before sharing a new code, the host checks local saves, listens for retained state and host pulses on the selected broker for just over five seconds, and sends a probe. Even an old retained snapshot counts as occupied. After five occupied candidates, leave and create again. A returning host keeps its code and tries the other broker if it sees another host. Brokers cannot reserve a code atomically or guarantee uniqueness across brokers.
 - The preferred broker is `wss://broker.emqx.io:8084/mqtt`. The fallback is `wss://broker.hivemq.com:8884/mqtt`. Clients automatically try the other broker after a connection failure or missing host heartbeat. The two brokers are independent. Guests look for a live host, and the host republishes its latest snapshot on reconnect.
 - The host processes requests in order. It publishes a versioned, retained snapshot on `state` at QoS 1. Guests validate incoming state and ignore old versions. Requests on `request` carry the player ID and, for turn actions, the round and index. A pending action is retried until the turn changes. A replay can't advance a later question.
 - Five-second check-ins and host messages on `pulse` track presence. After about 22 seconds without a check-in, a player is marked away and left out of future draws until they return. Current assignments stay fixed.
@@ -30,16 +40,15 @@ The 60 original questions are shuffled as a bag. Every slip comes out once befor
 
 ## Privacy
 
-Use first names and share the link privately with trusted friends. These are public brokers with no account or access controls. The code makes accidental discovery unlikely. Anyone monitoring topics could read or alter messages, and brokers may retain snapshots after play. The game sends names, random IDs, presence and game state including question numbers. It has no answer field, microphone access or analytics. Leaving keeps the browser's saved identity so you can rejoin.
+Six digits are easier to guess. Play multiplayer only with trusted friends, use first names and share the link privately. The public brokers have no account or access controls. Anyone monitoring topics could read or alter messages, and brokers may retain snapshots after play. The game sends names, random IDs, presence and game state including question numbers. It has no answer field, microphone access or analytics. Leaving keeps the browser's saved identity so you can rejoin.
 
 ## Verification
 
 Run `node test.mjs` with Node.js 20 or newer. No package installation is needed. Tests extract the rules directly from the HTML.
 
-- **8 passed, 0 failed** on Node.js 24.22.1. Coverage includes the question pool, invite codes, duplicate names, host and owner rules, stale updates, late arrivals, new rounds, refill boundaries over 100 rounds and malformed snapshots.
-- Served the HTML locally and tested three isolated Chromium sessions with the embedded MQTT.js client. Browser WebSocket connections were redirected to local Aedes MQTT brokers. Verified retained updates, link copying, joining by link and code, duplicate names, mid-round entry, a guest refresh with local storage blocked, host refresh, completion, a guest starting the next round and reconnecting. A separate two-broker run verified fallback with the primary unavailable to the host.
-- Inspected mobile screenshots of setup and play. With six sample players all 60 questions fit without page scrolling at 320 × 568, 360 × 640, 375 × 667, 393 × 740, 390 × 844, 414 × 896, 430 × 932, 1280 × 720 and 1440 × 900.
-- The workspace proxy blocked direct WebSocket tunnels to the public brokers. Public-network delivery and the native WhatsApp, Messenger and Instagram webviews remain unverified.
+- **15 passed, 0 failed** on Node.js 24.22.1. Tests cover code generation, invite parsing, autofill attributes, legacy codes, simulated broker collisions and fallback, Car mode, roster edits, question refills, multiplayer permissions, replays and snapshot validation.
+- Chromium checks covered one-phone play at 360 × 640, refresh, roster changes and invite paste. Two separate browser sessions at 320 × 568 used the embedded MQTT client with a local Aedes broker to check copied code and message, link join, host refresh, turn completion and a guest starting a new round.
+- Public brokers, native iOS autofill and messaging app webviews remain unverified.
 
 ## Assets
 
